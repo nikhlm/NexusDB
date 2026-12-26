@@ -10,8 +10,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(nexusdb
     src/main.cpp
     src/storage/hash_table.cpp
+    src/core/database.cpp
+    src/core/command_processor.cpp
 )
-
 target_include_directories(nexusdb PRIVATE include)
 
 # HashTable tests
@@ -32,3 +33,27 @@ add_executable(hash_table_benchmark
 )
 
 target_include_directories(hash_table_benchmark PRIVATE include)
+# Database tests
+add_executable(database_test
+    tests/database_test.cpp
+    src/core/database.cpp
+    src/storage/hash_table.cpp
+)
+
+target_include_directories(database_test PRIVATE include)
+
+add_test(NAME DatabaseTests COMMAND database_test)
+# CommandProcessor tests
+add_executable(command_processor_test
+    tests/command_processor_test.cpp
+    src/core/command_processor.cpp
+    src/core/database.cpp
+    src/storage/hash_table.cpp
+)
+
+target_include_directories(command_processor_test PRIVATE include)
+
+add_test(
+    NAME CommandProcessorTests
+    COMMAND command_processor_test
+)
