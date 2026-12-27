@@ -1,82 +1,176 @@
+
 #include "nexusdb/storage/hash_table.hpp"
 
-#include <cassert>
 #include <iostream>
 #include <string>
+#include <vector>
+#include <functional>
+#include <stdexcept>
 
 int main() {
-    nexusdb::HashTable db(1);
+
+    int passed = 0;
+    int failed = 0;
+
+    // Our test-checking function.
+    auto check = [&](const std::string& name, bool condition) {
+
+        if (condition) {
+            std::cout << "[PASS] " << name << '\n';
+            ++passed;
+        }
+        else {
+            std::cout << "[FAIL] " << name << '\n';
+            ++failed;
+        }
+    };
 
     // TEST 1: Insert and retrieve
-    db.set("name", "NexusDB");
+    {
+        nexusdb::HashTable db;
 
-    auto value = db.get("name");
+        db.set("name", "NexusDB");
 
-    assert(value.has_value());
-    assert(value.value() == "NexusDB");
+        auto value = db.get("name");
 
-    std::cout << "Test 1 passed: Insert and retrieve\n";
+        check(
+            "Insert and retrieve",
+            value.has_value() && value.value() == "NexusDB"
+        );
+    }
 
-    // TEST 2: Update an existing key
-    db.set("name", "NexusDB v1.0");
+    // TEST 2: Update existing key
+    {
+        nexusdb::HashTable db;
 
-    value = db.get("name");
+        db.set("name", "NexusDB");
+        db.set("name", "NexusDB v1.0");
 
-    assert(value.has_value());
-    assert(value.value() == "NexusDB v1.0");
+        auto value = db.get("name");
 
-    std::cout << "Test 2 passed: Update existing key\n";
+        check(
+            "Update existing key",
+            value.has_value() && value.value() == "NexusDB v1.0"
+        );
+    }
 
-    // TEST 3: Retrieve a missing key
-    value = db.get("missing");
+    // TEST 3: Retrieve missing key
+    {
+        nexusdb::HashTable db;
 
-    assert(!value.has_value());
+        check(
+            "Retrieve missing key",
+            !db.get("missing").has_value()
+        );
+    }
 
-    std::cout << "Test 3 passed: Missing key\n";
+    // TEST 4: Store empty value
+    {
+        nexusdb::HashTable db;
 
-    // TEST 4: Store an empty value
-    db.set("empty", "");
+        db.set("empty", "");
 
-    value = db.get("empty");
+        auto value = db.get("empty");
 
-    assert(value.has_value());
-    assert(value.value().empty());
+        check(
+            "Store empty value",
+            value.has_value() && value.value().empty()
+        );
+    }
 
-    std::cout << "Test 4 passed: Empty value\n";
+    // TEST 5: Collision handling
+    {
+        constexpr std::size_t capacity = 16;
 
-    // TEST 5: Handle collisions
-    // Capacity is 1, so every key maps to the same bucket.
-    db.set("key1", "value1");
-    db.set("key2", "value2");
-    db.set("key3", "value3");
+        nexusdb::HashTable db(capacity);
 
-    assert(db.get("key1").value() == "value1");
-    assert(db.get("key2").value() == "value2");
-    assert(db.get("key3").value() == "value3");
+        std::vector<std::vector<std::string>> groups(capacity);
 
-    std::cout << "Test 5 passed: Collision handling\n";
+        // Find three keys mapping to the same bucket.
+        for (int i = 0; i < 10000; ++i) {
+
+            std::string key = "collision_" + std::to_string(i);
+
+            std::size_t bucket =
+                std::hash<std::string>{}(key) % capacity;
+
+            groups[bucket].push_back(key);
+
+            if (groups[bucket].size() == 3) {
+                break;
+            }
+        }
+
+        bool found = false;
+
+        for (const auto& group : groups) {
+            if (group.size() == 3) {
+                found = true;
+                break;
+            }
+        }
+
+        if (found) {
+
+            std::size_t bucket = 0;
+
+            while (groups[bucket].size() != 3) {
+                ++bucket;
+            }
+
+            db.set(groups[bucket][0], "value1");
+            db.set(groups[bucket][1], "value2");
+            db.set(groups[bucket][2], "value3");
+
+            check(
+                "Collision handling",
+                db.get(groups[bucket][0]) == "value1" &&
+                db.get(groups[bucket][1]) == "value2" &&
+                db.get(groups[bucket][2]) == "value3"
+            );
+        }
+        else {
+            check("Collision handling", false);
+        }
+    }
 
     // TEST 6: Check existence
-    assert(db.exists("key1"));
-    assert(!db.exists("unknown"));
+    {
+        nexusdb::HashTable db;
 
-    std::cout << "Test 6 passed: Exists operation\n";
+        db.set("key1", "value1");
 
-    // TEST 7: Delete a key
-    bool deleted = db.remove("key2");
+        check(
+            "Exists operation",
+            db.exists("key1") && !db.exists("unknown")
+        );
+    }
 
-    assert(deleted);
-    assert(!db.exists("key2"));
+    // TEST 7: Delete existing key
+    {
+        nexusdb::HashTable db;
 
-    std::cout << "Test 7 passed: Delete operation\n";
+        db.set("key1", "value1");
 
-    // TEST 8: Delete a nonexistent key
-    deleted = db.remove("unknown");
+        bool deleted = db.remove("key1");
 
-    assert(!deleted);
+        check(
+            "Delete existing key",
+            deleted && !db.exists("key1")
+        );
+    }
+
+    // TEST 8: Delete nonexistent key
+    {
+        nexusdb::HashTable db;
+
+        check(
+            "Delete nonexistent key",
+            !db.remove("unknown")
+        );
+    }
 
     // TEST 9: Dynamic resizing
-
     nexusdb::HashTable large_db(4);
 
     for (int i = 0; i < 1000; ++i) {
@@ -86,89 +180,150 @@ int main() {
         );
     }
 
-    assert(large_db.size() == 1000);
-    assert(large_db.bucket_count() > 4);
-    assert(large_db.load_factor() <= 0.75);
-
-    std::cout << "Test 9 passed: Dynamic resizing\n";
-
+    check(
+        "Dynamic resizing",
+        large_db.size() == 1000 &&
+        large_db.bucket_count() > 4 &&
+        large_db.load_factor() <= 0.75
+    );
 
     // TEST 10: Data integrity after rehashing
+    bool integrity = true;
 
     for (int i = 0; i < 1000; ++i) {
+
         auto result = large_db.get(
             "key" + std::to_string(i)
         );
 
-        assert(result.has_value());
+        if (!result.has_value() ||
+            result.value() != "value" + std::to_string(i)) {
 
-        assert(
-            result.value() == "value" + std::to_string(i)
+            integrity = false;
+            break;
+        }
+    }
+
+    check("Data integrity after rehashing", integrity);
+
+    // TEST 11: Size tracking after deletion
+    large_db.remove("key10");
+
+    check(
+        "Size tracking after deletion",
+        large_db.size() == 999 &&
+        !large_db.exists("key10")
+    );
+
+    // TEST 12: Updating must not increase size
+    {
+        nexusdb::HashTable db;
+
+        db.set("name", "Nikhil");
+        db.set("name", "NexusDB");
+
+        auto value = db.get("name");
+
+        check(
+            "Updating preserves size",
+            db.size() == 1 &&
+            value.has_value() &&
+            value.value() == "NexusDB"
         );
     }
 
-    std::cout << "Test 10 passed: Data integrity after rehashing\n";
+    // TEST 13: Missing deletion preserves size
+    {
+        nexusdb::HashTable db;
 
+        db.set("a", "1");
+        db.set("b", "2");
 
-    // TEST 11: Size tracking after deletion
+        std::size_t old_size = db.size();
 
-    large_db.remove("key10");
+        bool deleted = db.remove("missing");
 
-    assert(large_db.size() == 999);
-    assert(!large_db.exists("key10"));
+        check(
+            "Missing deletion preserves size",
+            !deleted && db.size() == old_size
+        );
+    }
 
-#include <stdexcept>
+    // TEST 14: Repeated insertion must not create duplicates
+    {
+        nexusdb::HashTable db;
 
-// TEST 12: Updating must not increase size
-nexusdb::HashTable edge_db;
+        db.set("name", "First");
+        db.set("name", "Second");
+        db.set("name", "Third");
 
-edge_db.set("name", "Nikhil");
-edge_db.set("name", "NexusDB");
+        auto value = db.get("name");
 
-assert(edge_db.size() == 1);
-assert(edge_db.get("name").value() == "NexusDB");
+        check(
+            "Repeated insertion creates no duplicates",
+            db.size() == 1 &&
+            value.has_value() &&
+            value.value() == "Third"
+        );
+    }
 
-std::cout << "Test 12 passed: Updating preserves size\n";
+    // TEST 15: Zero capacity must throw an exception
+    {
+        bool exception_caught = false;
 
-// TEST 13: Removing missing key preserves size
-std::size_t old_size = edge_db.size();
+        try {
+            nexusdb::HashTable invalid_db(0);
+        }
+        catch (const std::invalid_argument&) {
+            exception_caught = true;
+        }
 
-assert(!edge_db.remove("missing"));
+        check("Zero capacity rejected", exception_caught);
+    }
 
-assert(edge_db.size() == old_size);
+    // TEST 16: Empty key
+    {
+        nexusdb::HashTable db;
 
-std::cout << "Test 13 passed: Missing deletion preserves size\n";
+        db.set("", "empty-key-value");
 
-// TEST 14: Repeated insertion must not create duplicates
-edge_db.set("name", "First");
-edge_db.set("name", "Second");
-edge_db.set("name", "Third");
+        auto value = db.get("");
 
-assert(edge_db.size() == 1);
-assert(edge_db.get("name").value() == "Third");
+        check(
+            "Empty key handling",
+            value.has_value() &&
+            value.value() == "empty-key-value"
+        );
+    }
 
-std::cout << "Test 14 passed: No duplicate keys\n";
+    // TEST 17: Large value
+    {
+        nexusdb::HashTable db;
 
-// TEST 15: Zero capacity must throw an exception
-bool exception_caught = false;
+        std::string large_value(1'000'000, 'X');
 
-try {
-    nexusdb::HashTable invalid_db(0);
-} catch (const std::invalid_argument&) {
-    exception_caught = true;
-}
+        db.set("large", large_value);
 
-assert(exception_caught);
+        auto result = db.get("large");
 
-std::cout << "Test 15 passed: Zero capacity rejected\n";
+        check(
+            "Large value handling",
+            result.has_value() &&
+            result.value() == large_value
+        );
+    }
 
+    // FINAL SUMMARY
+    std::cout << "\n========== TEST SUMMARY ==========\n";
 
-    std::cout << "Test 15 passed: Size tracking after deletion\n";
+    std::cout << "Passed: " << passed << '\n';
+    std::cout << "Failed: " << failed << '\n';
 
+    if (failed == 0) {
+        std::cout << "All tests passed!\n";
+        return 0;
+    }
 
-    std::cout << "Test 15 passed: Delete missing key\n";
-
-    
-std::cout << "\nAll 15 tests passed! NexusDB HashTable is working.\n";
-    return 0;
+    std::cout << "Some tests failed!\n";
+    return 1;
 }
