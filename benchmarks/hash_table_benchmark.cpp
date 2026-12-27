@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -19,29 +20,141 @@ struct BenchmarkResult {
     double operations_per_second;
 };
 
-// Calculate the median of recorded execution times.
+struct LatencyResult {
+    double p50;
+    double p95;
+    double p99;
+};
+
+// --------------------------------------------------
+// MEDIAN CALCULATION
+// --------------------------------------------------
+
 double calculate_median(std::vector<double> times) {
+    if (times.empty()) {
+        throw std::invalid_argument("Cannot calculate median of empty data");
+    }
+
     std::sort(times.begin(), times.end());
 
     return times[times.size() / 2];
 }
 
-// Run an operation multiple times and calculate its median.
-template <typename Function>
-BenchmarkResult measure(
-    Function operation,
+// --------------------------------------------------
+// PERCENTILE CALCULATION
+// --------------------------------------------------
+
+double calculate_percentile_sorted(
+    const std::vector<double>& latencies,
+    double percentile
+) {
+    if (latencies.empty()) {
+        throw std::invalid_argument("Latency samples cannot be empty");
+    }
+
+    if (percentile <= 0.0 || percentile > 1.0) {
+        throw std::invalid_argument(
+            "Percentile must be greater than 0 and at most 1"
+        );
+    }
+
+    std::size_t index = static_cast<std::size_t>(
+        std::ceil(percentile * latencies.size())
+    ) - 1;
+
+    return latencies[index];
+}
+
+LatencyResult calculate_latency_result(
+    std::vector<double> latencies
+) {
+    if (latencies.empty()) {
+        throw std::invalid_argument("Latency samples cannot be empty");
+    }
+
+    std::sort(latencies.begin(), latencies.end());
+
+    return {
+        calculate_percentile_sorted(latencies, 0.50),
+        calculate_percentile_sorted(latencies, 0.95),
+        calculate_percentile_sorted(latencies, 0.99)
+    };
+}
+
+// --------------------------------------------------
+// DATA GENERATION
+// --------------------------------------------------
+
+std::vector<std::string> generate_keys(std::size_t count) {
+    std::vector<std::string> keys;
+    keys.reserve(count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        keys.push_back("key_" + std::to_string(i));
+    }
+
+    return keys;
+}
+
+std::vector<std::string> generate_values(std::size_t count) {
+    std::vector<std::string> values;
+    values.reserve(count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        values.push_back("value_" + std::to_string(i));
+    }
+
+    return values;
+}
+
+// --------------------------------------------------
+// INSERTION BENCHMARK
+// --------------------------------------------------
+
+template <typename RunOnce>
+BenchmarkResult measure_insertion(
+    RunOnce run_once,
     std::size_t operation_count
 ) {
     std::vector<double> times;
+    times.reserve(REPETITIONS);
 
-    // Warmup run.
+    for (int repetition = 0; repetition < REPETITIONS; ++repetition) {
+        times.push_back(run_once());
+    }
+
+    double median_ms = calculate_median(times);
+
+    double operations_per_second =
+        static_cast<double>(operation_count) /
+        (median_ms / 1000.0);
+
+    return {
+        median_ms,
+        operations_per_second
+    };
+}
+
+// --------------------------------------------------
+// THROUGHPUT BENCHMARK
+// --------------------------------------------------
+
+template <typename Operation>
+BenchmarkResult measure(
+    Operation operation,
+    std::size_t operation_count,
+    std::size_t& checksum_out
+) {
+    std::vector<double> times;
+    times.reserve(REPETITIONS);
+
+    // Warm-up run
     operation();
 
-    // Actual measurement runs.
-    for (int i = 0; i < REPETITIONS; ++i) {
+    for (int repetition = 0; repetition < REPETITIONS; ++repetition) {
         auto start = Clock::now();
 
-        operation();
+        std::size_t checksum = operation();
 
         auto end = Clock::now();
 
@@ -51,132 +164,177 @@ BenchmarkResult measure(
             ).count();
 
         times.push_back(elapsed_ms);
+        checksum_out = checksum;
     }
 
     double median_ms = calculate_median(times);
-    double seconds = median_ms / 1000.0;
 
-    double throughput =
-        static_cast<double>(operation_count) / seconds;
+    double operations_per_second =
+        static_cast<double>(operation_count) /
+        (median_ms / 1000.0);
 
-    return {median_ms, throughput};
+    return {
+        median_ms,
+        operations_per_second
+    };
 }
 
-// Measure insertion without including container construction
-// or destruction in the timed interval.
-template <typename Factory, typename Insert>
-BenchmarkResult measure_insertion(
-    Factory make_container,
-    Insert insert,
-    std::size_t operation_count
+// --------------------------------------------------
+// LOOKUP LATENCY BENCHMARK
+// --------------------------------------------------
+
+template <typename Lookup>
+LatencyResult measure_lookup_latency(
+    Lookup lookup,
+    const std::vector<std::string>& keys,
+    std::size_t& checksum_out
 ) {
-    std::vector<double> times;
+    std::vector<double> latencies;
+    latencies.reserve(keys.size());
 
-    // Warmup run.
-    {
-        auto table = make_container();
-        insert(table);
+    std::size_t checksum = 0;
+
+    // Warm-up: do not include these operations in latency samples.
+    const std::size_t warmup_count =
+        std::min<std::size_t>(1000, keys.size());
+
+    for (std::size_t i = 0; i < warmup_count; ++i) {
+        checksum += lookup(keys[i]);
     }
 
-    // Actual measurement runs.
-    for (int i = 0; i < REPETITIONS; ++i) {
-        // Create a fresh container before timing.
-        auto table = make_container();
-
+    // Measure individual lookups.
+    for (const auto& key : keys) {
         auto start = Clock::now();
 
-        insert(table);
+        std::size_t result = lookup(key);
 
         auto end = Clock::now();
 
-        double elapsed_ms =
-            std::chrono::duration<double, std::milli>(
+        checksum += result;
+
+        double latency_ns =
+            std::chrono::duration<double, std::nano>(
                 end - start
             ).count();
 
-        times.push_back(elapsed_ms);
-
-        // Container is destroyed after timing.
+        latencies.push_back(latency_ns);
     }
 
-    double median_ms = calculate_median(times);
-    double seconds = median_ms / 1000.0;
+    checksum_out = checksum;
 
-    double throughput =
-        static_cast<double>(operation_count) / seconds;
-
-    return {median_ms, throughput};
+    return calculate_latency_result(std::move(latencies));
 }
+
+// --------------------------------------------------
+// OUTPUT HELPERS
+// --------------------------------------------------
 
 void print_result(
     const std::string& name,
     const BenchmarkResult& result
 ) {
-    std::cout << name << ": "
+    std::cout << std::left << std::setw(16) << name
+              << std::right
+              << std::fixed << std::setprecision(2)
               << result.median_ms << " ms | "
               << result.operations_per_second
               << " ops/sec\n";
 }
 
-void run_benchmark(std::size_t count) {
+void print_latency_result(
+    const std::string& name,
+    const LatencyResult& result
+) {
+    std::cout << std::left << std::setw(16) << name
+              << std::right
+              << std::fixed << std::setprecision(2)
+              << "p50: " << result.p50 << " ns | "
+              << "p95: " << result.p95 << " ns | "
+              << "p99: " << result.p99 << " ns\n";
+}
 
-    std::vector<std::string> keys;
-    std::vector<std::string> values;
+// --------------------------------------------------
+// MAIN BENCHMARK FOR ONE DATASET
+// --------------------------------------------------
 
-    keys.reserve(count);
-    values.reserve(count);
+void run_benchmark(std::size_t dataset_size) {
+    std::cout << "\n========================================\n";
+    std::cout << "Dataset size: " << dataset_size << "\n";
+    std::cout << "========================================\n";
 
-    // Prepare benchmark data outside timed sections.
-    for (std::size_t i = 0; i < count; ++i) {
-        keys.push_back("key_" + std::to_string(i));
-        values.push_back("value_" + std::to_string(i));
-    }
+    // Prepare data outside the timed benchmark.
+    const auto keys = generate_keys(dataset_size);
+    const auto values = generate_values(dataset_size);
 
-    // ---------------- INSERTION BENCHMARK ----------------
+    // ----------------------------------------------
+    // INSERTION BENCHMARK
+    // ----------------------------------------------
 
-    auto custom_insert = measure_insertion(
-        [] {
-            return nexusdb::HashTable{};
-        },
-        [&](auto& table) {
-            for (std::size_t i = 0; i < count; ++i) {
+    auto custom_insertion = measure_insertion(
+        [&]() {
+            nexusdb::HashTable table;
+
+            auto start = Clock::now();
+
+            for (std::size_t i = 0; i < dataset_size; ++i) {
                 table.set(keys[i], values[i]);
             }
+
+            auto end = Clock::now();
+
+            return std::chrono::duration<double, std::milli>(
+                end - start
+            ).count();
         },
-        count
+        dataset_size
     );
 
-    auto standard_insert = measure_insertion(
-        [] {
-            return std::unordered_map<std::string, std::string>{};
-        },
-        [&](auto& table) {
-            for (std::size_t i = 0; i < count; ++i) {
+    auto standard_insertion = measure_insertion(
+        [&]() {
+            std::unordered_map<std::string, std::string> table;
+
+            // Reserve memory before timing.
+            table.reserve(dataset_size);
+
+            auto start = Clock::now();
+
+            for (std::size_t i = 0; i < dataset_size; ++i) {
                 table[keys[i]] = values[i];
             }
+
+            auto end = Clock::now();
+
+            return std::chrono::duration<double, std::milli>(
+                end - start
+            ).count();
         },
-        count
+        dataset_size
     );
 
-    // ---------------- PREPARE LOOKUP TABLES ----------------
+    // ----------------------------------------------
+    // PREPARE TABLES FOR LOOKUP
+    // ----------------------------------------------
 
     nexusdb::HashTable custom_table;
 
     std::unordered_map<std::string, std::string> standard_table;
+    standard_table.reserve(dataset_size);
 
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t i = 0; i < dataset_size; ++i) {
         custom_table.set(keys[i], values[i]);
         standard_table[keys[i]] = values[i];
     }
 
+    // ----------------------------------------------
+    // LOOKUP THROUGHPUT BENCHMARK
+    // ----------------------------------------------
+
     std::size_t custom_checksum = 0;
     std::size_t standard_checksum = 0;
 
-    // ---------------- LOOKUP BENCHMARK ----------------
-
     auto custom_lookup = measure(
         [&]() {
-            std::size_t current_checksum = 0;
+            std::size_t checksum = 0;
 
             for (const auto& key : keys) {
                 auto result = custom_table.get(key);
@@ -187,17 +345,18 @@ void run_benchmark(std::size_t count) {
                     );
                 }
 
-                current_checksum += result->size();
+                checksum += result->size();
             }
 
-            custom_checksum = current_checksum;
+            return checksum;
         },
-        count
+        dataset_size,
+        custom_checksum
     );
 
     auto standard_lookup = measure(
         [&]() {
-            std::size_t current_checksum = 0;
+            std::size_t checksum = 0;
 
             for (const auto& key : keys) {
                 auto result = standard_table.find(key);
@@ -208,81 +367,157 @@ void run_benchmark(std::size_t count) {
                     );
                 }
 
-                std::string value = result->second;
-                current_checksum += value.size();
+                checksum += result->second.size();
             }
 
-            standard_checksum = current_checksum;
+            return checksum;
         },
-        count
+        dataset_size,
+        standard_checksum
     );
 
-    // ---------------- VERIFY RESULTS ----------------
+    // ----------------------------------------------
+    // LOOKUP LATENCY BENCHMARK
+    // ----------------------------------------------
+
+    std::size_t custom_latency_checksum = 0;
+    std::size_t standard_latency_checksum = 0;
+
+    auto custom_latency = measure_lookup_latency(
+        [&](const std::string& key) -> std::size_t {
+            auto result = custom_table.get(key);
+
+            if (!result.has_value()) {
+                throw std::runtime_error(
+                    "NexusDB latency lookup failed"
+                );
+            }
+
+            return result->size();
+        },
+        keys,
+        custom_latency_checksum
+    );
+
+    auto standard_latency = measure_lookup_latency(
+        [&](const std::string& key) -> std::size_t {
+            auto result = standard_table.find(key);
+
+            if (result == standard_table.end()) {
+                throw std::runtime_error(
+                    "unordered_map latency lookup failed"
+                );
+            }
+
+            // Copy the value to make the lookup result handling
+            // comparable to HashTable::get(), which returns a copy.
+            std::string value = result->second;
+
+            return value.size();
+        },
+        keys,
+        standard_latency_checksum
+    );
+
+    // ----------------------------------------------
+    // VERIFY RESULTS
+    // ----------------------------------------------
 
     if (custom_checksum != standard_checksum) {
         throw std::runtime_error(
-            "Lookup results do not match"
+            "Lookup throughput checksums do not match"
         );
     }
 
-    // ---------------- PRINT RESULTS ----------------
+    if (custom_latency_checksum != standard_latency_checksum) {
+        throw std::runtime_error(
+            "Lookup latency checksums do not match"
+        );
+    }
 
-    std::cout << "\n========================================\n";
-    std::cout << "Dataset size: " << count << '\n';
-    std::cout << "========================================\n";
-
-    std::cout << std::fixed << std::setprecision(2);
+    // ----------------------------------------------
+    // PRINT RESULTS
+    // ----------------------------------------------
 
     std::cout << "\nInsertion:\n";
-    print_result("NexusDB", custom_insert);
-    print_result("unordered_map", standard_insert);
 
-    std::cout << "\nLookup:\n";
+    print_result("NexusDB", custom_insertion);
+    print_result("unordered_map", standard_insertion);
+
+    std::cout << "\nLookup throughput:\n";
+
     print_result("NexusDB", custom_lookup);
     print_result("unordered_map", standard_lookup);
+
+    std::cout << "\nLookup latency:\n";
+
+    print_latency_result("NexusDB", custom_latency);
+    print_latency_result("unordered_map", standard_latency);
+
+    // ----------------------------------------------
+    // HASH TABLE STATISTICS
+    // ----------------------------------------------
 
     std::cout << "\nNexusDB statistics:\n";
 
     std::cout << "Entries: "
-              << custom_table.size() << '\n';
+              << custom_table.size() << "\n";
 
     std::cout << "Buckets: "
-              << custom_table.bucket_count() << '\n';
+              << custom_table.bucket_count() << "\n";
 
     std::cout << "Load factor: "
-              << custom_table.load_factor() << '\n';
+              << std::fixed << std::setprecision(4)
+              << custom_table.load_factor() << "\n";
 
-    std::cout << "\nLookup verification:\n";
+    // ----------------------------------------------
+    // CHECKSUM VERIFICATION
+    // ----------------------------------------------
 
-    std::cout << "NexusDB checksum: "
-              << custom_checksum << '\n';
+    std::cout << "\nChecksum verification:\n";
 
-    std::cout << "Standard checksum: "
-              << standard_checksum << '\n';
+    std::cout << "Throughput checksum: "
+              << custom_checksum << "\n";
 
-    std::cout << "Results match: YES\n";
+    std::cout << "Latency checksum: "
+              << custom_latency_checksum << "\n";
 
-    std::cout << "----------------------------------------\n";
+    std::cout << "All lookup results match.\n";
 }
 
+// --------------------------------------------------
+// PROGRAM ENTRY POINT
+// --------------------------------------------------
+
 int main() {
+    try {
+        const std::vector<std::size_t> dataset_sizes = {
+            1000,
+            10000,
+            100000,
+            1000000
+        };
 
-    std::cout << "========================================\n";
-    std::cout << "       NexusDB Performance Benchmark\n";
-    std::cout << "========================================\n";
+        std::cout << "========================================\n";
+        std::cout << "       NexusDB Performance Benchmark\n";
+        std::cout << "========================================\n";
 
-    std::vector<std::size_t> dataset_sizes = {
-        1'000,
-        10'000,
-        100'000,
-        1'000'000
-    };
+        std::cout << "Repetitions: " << REPETITIONS << "\n";
 
-    for (std::size_t count : dataset_sizes) {
-        run_benchmark(count);
+        for (std::size_t size : dataset_sizes) {
+            run_benchmark(size);
+        }
+
+        std::cout << "\n========================================\n";
+        std::cout << "       Benchmark completed successfully\n";
+        std::cout << "========================================\n";
     }
+    catch (const std::exception& error) {
+        std::cerr << "\nBenchmark failed: "
+                  << error.what() << "\n";
 
-    std::cout << "\nAll benchmarks completed successfully.\n";
+        return 1;
+    }
 
     return 0;
 }
