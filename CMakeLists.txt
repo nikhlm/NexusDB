@@ -50,10 +50,16 @@ add_executable(command_processor_test
     src/core/database.cpp
     src/storage/hash_table.cpp
 )
+add_executable(protocol_test
+    tests/protocol_test.cpp
+    src/network/protocol.cpp
+)
 
+target_include_directories(protocol_test PRIVATE include)
 target_include_directories(command_processor_test PRIVATE include)
 
 add_test(
     NAME CommandProcessorTests
     COMMAND command_processor_test
 )
+add_test(NAME ProtocolTests COMMAND protocol_test)
